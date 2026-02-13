@@ -1,0 +1,673 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Crow Shooter (Index Finger • Dwell Kill • Game Over)</title>
+  <style>
+    html, body { height: 100%; margin: 0; }
+    body{
+      background:#0b1020; display:grid; place-items:center;
+      font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif; color:#e8eefc;
+    }
+    .wrap{ width:min(1100px,96vw); }
+    .hud{ display:flex; gap:12px; align-items:center; justify-content:space-between; margin:10px 0 12px; flex-wrap:wrap; }
+    .card{
+      background:rgba(255,255,255,0.06);
+      border:1px solid rgba(255,255,255,0.10);
+      border-radius:14px; padding:10px 12px;
+      backdrop-filter: blur(10px);
+      box-shadow:0 10px 30px rgba(0,0,0,0.25);
+    }
+    .title{ font-weight:800; display:flex; gap:10px; align-items:center; letter-spacing:0.3px; }
+    .title small{ font-weight:500; opacity:0.8; }
+    .row{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    .mono{ font-family: ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace; }
+    .btn{
+      border:1px solid rgba(255,255,255,0.2);
+      background:rgba(255,255,255,0.08);
+      color:#e8eefc;
+      border-radius:12px;
+      padding:10px 12px;
+      cursor:pointer;
+      font-weight:700;
+    }
+    .btn:hover{ background:rgba(255,255,255,0.12); }
+    .badge{
+      padding:6px 10px; border-radius:999px;
+      background:rgba(0,255,200,0.10);
+      border:1px solid rgba(0,255,200,0.25);
+      color:#b8fff2;
+      font-weight:800; font-size:12px;
+    }
+    .badge.warn{ background:rgba(255,200,0,0.10); border-color:rgba(255,200,0,0.25); color:#fff2b8; }
+    .badge.err{ background:rgba(255,80,80,0.10); border-color:rgba(255,80,80,0.25); color:#ffd0d0; }
+
+    #stage{
+      width:100%;
+      aspect-ratio:16/9;
+      border-radius:18px;
+      overflow:hidden;
+      border:1px solid rgba(255,255,255,0.10);
+      background:#0f1631;
+      box-shadow:0 16px 40px rgba(0,0,0,0.35);
+      display:block;
+    }
+    video{ display:none; } /* tracking only */
+    .hint{ opacity:0.88; line-height:1.45; font-size:14px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div class="card title">🐦‍⬛ Crow Shooter <small>Index finger = crosshair • Hold 0.2s on crow to kill</small></div>
+
+      <div class="card row">
+        <div id="status" class="badge warn">Camera: waiting</div>
+        <div class="mono">Kills: <span id="score">0</span></div>
+        <div class="mono">Lock: <span id="lock">—</span></div>
+        <button class="btn" id="startBtn">Start</button>
+        <button class="btn" id="resetBtn">Reset</button>
+      </div>
+    </div>
+
+    <canvas id="stage" width="1280" height="720"></canvas>
+
+    <div class="card hint" style="margin-top:12px;">
+      Tips: Use one hand, good lighting, keep your index fingertip in the camera frame.
+    </div>
+
+    <video id="video" playsinline></video>
+  </div>
+
+  <!-- MediaPipe Hands -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+  <script>
+    (() => {
+      // ---------- Canvas & UI ----------
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+      const scoreEl = document.getElementById("score");
+      const statusEl = document.getElementById("status");
+      const lockEl = document.getElementById("lock");
+      const startBtn = document.getElementById("startBtn");
+      const resetBtn = document.getElementById("resetBtn");
+      const video = document.getElementById("video");
+
+      function resizeCanvasToDisplaySize() {
+        const rect = canvas.getBoundingClientRect();
+        const dpr = Math.max(1, window.devicePixelRatio || 1);
+        const targetW = Math.round(rect.width * dpr);
+        const targetH = Math.round(rect.height * dpr);
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+      }
+      window.addEventListener("resize", resizeCanvasToDisplaySize);
+      resizeCanvasToDisplaySize();
+
+      // ---------- Audio ----------
+      let audioCtx = null;
+      function ensureAudio() {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === "suspended") audioCtx.resume();
+      }
+      function playKillSound() {
+        ensureAudio();
+        const t = audioCtx.currentTime;
+
+        const gain = audioCtx.createGain();
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.exponentialRampToValueAtTime(0.35, t + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.14);
+        gain.connect(audioCtx.destination);
+
+        const osc = audioCtx.createOscillator();
+        osc.type = "square";
+        osc.frequency.setValueAtTime(520, t);
+        osc.frequency.exponentialRampToValueAtTime(160, t + 0.12);
+        osc.connect(gain);
+        osc.start(t);
+        osc.stop(t + 0.14);
+      }
+
+      // ---------- Game Settings ----------
+      const MAX_CROWS = 20;
+      const CROW_RADIUS = 40;
+      const DWELL_KILL_MS = 200; // 0.2 seconds
+      const SPEED_MIN = 23.0;    // 2x
+      const SPEED_MAX = 37.0;    // 2x
+
+      // ---------- State ----------
+      let score = 0;
+      const crows = [];
+      let running = false;
+      let gameOver = false;
+
+      const finger = {
+        x: canvas.width * 0.5,
+        y: canvas.height * 0.5,
+        visible: false,
+        smoothX: canvas.width * 0.5,
+        smoothY: canvas.height * 0.5,
+      };
+
+      let lockedCrowId = null;
+      let lockedSince = 0;
+
+      let lockedHandIndex = null;
+      let handLastSeenAt = 0;
+
+      // ---------- Helpers ----------
+      function rand(a,b){ return a + Math.random()*(b-a); }
+
+      // ---------- Background ----------
+      function drawSky() {
+        const w = canvas.width, h = canvas.height;
+        const g = ctx.createLinearGradient(0, 0, 0, h);
+        g.addColorStop(0, "#0b2a6f");
+        g.addColorStop(0.50, "#3b7bd6");
+        g.addColorStop(1, "#b9e7ff");
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+
+        ctx.save();
+        ctx.globalAlpha = 0.55;
+        const sunX = w * 0.82, sunY = h * 0.18;
+        const rg = ctx.createRadialGradient(sunX, sunY, 0, sunX, sunY, h * 0.35);
+        rg.addColorStop(0, "rgba(255, 240, 180, 0.85)");
+        rg.addColorStop(1, "rgba(255, 240, 180, 0)");
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        ctx.arc(sunX, sunY, h * 0.35, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawGrass() {
+        const w = canvas.width, h = canvas.height;
+        const grassTop = h * 0.78;
+        const g = ctx.createLinearGradient(0, grassTop, 0, h);
+        g.addColorStop(0, "#2d8f3b");
+        g.addColorStop(1, "#165f23");
+        ctx.fillStyle = g;
+        ctx.fillRect(0, grassTop, w, h - grassTop);
+      }
+
+      // ---------- Crows ----------
+      let crowSeq = 1;
+
+      function randomSpawnEdge(w, h) {
+        const side = Math.floor(Math.random() * 4); // 0 L,1 R,2 T,3 B
+        const margin = 140;
+        const gy = h * 0.78 - 160;
+        if (side === 0) return { x: -margin, y: rand(h*0.10, gy), dx: 1, dy: rand(-0.25, 0.25) };
+        if (side === 1) return { x: w+margin, y: rand(h*0.10, gy), dx: -1, dy: rand(-0.25, 0.25) };
+        if (side === 2) return { x: rand(w*0.10, w*0.90), y: -margin, dx: rand(-0.25, 0.25), dy: 1 };
+        return             { x: rand(w*0.10, w*0.90), y: h+margin, dx: rand(-0.25, 0.25), dy: -1 };
+      }
+
+      function crowFullyInsideViewport(c) {
+        // fully visible = entire circle inside canvas
+        return (
+          (c.x - c.r) >= 0 &&
+          (c.x + c.r) <= canvas.width &&
+          (c.y - c.r) >= 0 &&
+          (c.y + c.r) <= canvas.height
+        );
+      }
+
+      function shouldGameOver() {
+        const alive = crows.filter(c => c.alive);
+        if (alive.length !== MAX_CROWS) return false;
+        return alive.every(crowFullyInsideViewport);
+      }
+
+      function endGame() {
+        gameOver = true;
+        statusEl.className = "badge err";
+        statusEl.textContent = "Game Over";
+        startBtn.textContent = "Start Again";
+        // Stop locking
+        lockedCrowId = null;
+        lockEl.textContent = "—";
+      }
+
+      function drawGameOverOverlay() {
+        ctx.save();
+        ctx.globalAlpha = 0.78;
+        ctx.fillStyle = "black";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.globalAlpha = 1;
+
+        ctx.fillStyle = "white";
+        ctx.textAlign = "center";
+
+        ctx.font = `${Math.max(28, canvas.width * 0.035)}px system-ui`;
+        ctx.fillText("GAME OVER", canvas.width / 2, canvas.height * 0.42);
+
+        ctx.font = `${Math.max(16, canvas.width * 0.02)}px system-ui`;
+        ctx.fillText(`Total kills: ${score}`, canvas.width / 2, canvas.height * 0.51);
+
+        ctx.font = `${Math.max(14, canvas.width * 0.016)}px system-ui`;
+        ctx.fillText("Click Start Again to restart", canvas.width / 2, canvas.height * 0.58);
+
+        ctx.restore();
+      }
+
+      function isOverlapping(x, y, r) {
+        for (const c of crows) {
+          if (!c.alive) continue;
+          const d = Math.hypot(x - c.x, y - c.y);
+          if (d < (r + c.r) * 1.10) return true;
+        }
+        return false;
+      }
+
+      function spawnCrow() {
+        const w = canvas.width, h = canvas.height;
+
+        for (let tries = 0; tries < 40; tries++) {
+          const e = randomSpawnEdge(w, h);
+          if (!isOverlapping(e.x, e.y, CROW_RADIUS)) {
+            const speed = rand(SPEED_MIN, SPEED_MAX);
+            crows.push({
+              id: crowSeq++,
+              x: e.x, y: e.y,
+              vx: e.dx * speed,
+              vy: e.dy * speed * 0.55 + rand(-0.12, 0.12),
+              r: CROW_RADIUS,
+              wing: rand(0, Math.PI*2),
+              alive: true
+            });
+            return;
+          }
+        }
+
+        // fallback
+        const e = randomSpawnEdge(w, h);
+        const speed = rand(SPEED_MIN, SPEED_MAX);
+        crows.push({
+          id: crowSeq++,
+          x: e.x, y: e.y,
+          vx: e.dx * speed,
+          vy: e.dy * speed * 0.55 + rand(-0.12, 0.12),
+          r: CROW_RADIUS,
+          wing: rand(0, Math.PI*2),
+          alive: true
+        });
+      }
+
+      function ensureCrows() {
+        const aliveCount = crows.filter(c => c.alive).length;
+        for (let i = aliveCount; i < MAX_CROWS; i++) spawnCrow();
+      }
+
+      function drawCrow(c) {
+        ctx.save();
+        ctx.translate(c.x, c.y);
+        const dir = c.vx >= 0 ? 1 : -1;
+        ctx.scale(dir, 1);
+
+        ctx.fillStyle = "#0e0f14";
+        ctx.beginPath();
+        ctx.ellipse(0, 0, c.r * 0.95, c.r * 0.60, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.ellipse(c.r * 0.78, -c.r * 0.22, c.r * 0.40, c.r * 0.32, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "#1b1c22";
+        ctx.beginPath();
+        ctx.moveTo(c.r * 1.10, -c.r * 0.22);
+        ctx.lineTo(c.r * 1.55, -c.r * 0.08);
+        ctx.lineTo(c.r * 1.10, 0.05);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = "#d7d7d7";
+        ctx.beginPath();
+        ctx.arc(c.r * 0.90, -c.r * 0.30, Math.max(2.0, c.r * 0.085), 0, Math.PI * 2);
+        ctx.fill();
+
+        const flap = Math.sin(c.wing) * (c.r * 0.45);
+        ctx.strokeStyle = "#0a0b0f";
+        ctx.lineWidth = Math.max(2.5, c.r * 0.11);
+        ctx.lineCap = "round";
+
+        ctx.beginPath();
+        ctx.moveTo(-c.r * 0.25, -c.r * 0.12);
+        ctx.quadraticCurveTo(-c.r * 1.2, -c.r * 0.85 - flap, -c.r * 1.55, -c.r * 0.08);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(-c.r * 0.10, -c.r * 0.06);
+        ctx.quadraticCurveTo(-c.r * 0.70, c.r * 0.62 + flap, -c.r * 1.25, c.r * 0.30);
+        ctx.stroke();
+
+        ctx.restore();
+      }
+
+      function separateCrows() {
+        for (let i = 0; i < crows.length; i++) {
+          const a = crows[i]; if (!a.alive) continue;
+          for (let j = i + 1; j < crows.length; j++) {
+            const b = crows[j]; if (!b.alive) continue;
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const d = Math.hypot(dx, dy) || 0.0001;
+            const minD = (a.r + b.r) * 0.95;
+            if (d < minD) {
+              const push = (minD - d) * 0.5;
+              const nx = dx / d, ny = dy / d;
+              a.x -= nx * push; a.y -= ny * push;
+              b.x += nx * push; b.y += ny * push;
+            }
+          }
+        }
+      }
+
+      function updateCrows(dt) {
+        const w = canvas.width, h = canvas.height;
+        const grassTop = h * 0.78;
+
+        for (const c of crows) {
+          if (!c.alive) continue;
+
+          c.x += c.vx * dt;
+          c.y += c.vy * dt;
+          c.wing += dt * 20;
+
+          if (c.y < h * 0.06) c.vy = Math.abs(c.vy);
+          if (c.y > grassTop - 160) c.vy = -Math.abs(c.vy);
+
+          // if far outside, mark dead -> will respawn to keep MAX_CROWS
+          if (c.x < -400 || c.x > w + 400 || c.y < -400 || c.y > h + 400) {
+            c.alive = false;
+          }
+        }
+
+        // remove dead
+        for (let i = crows.length - 1; i >= 0; i--) {
+          if (!crows[i].alive) crows.splice(i, 1);
+        }
+
+        separateCrows();
+        ensureCrows();
+      }
+
+      function killCrow(c) {
+        c.alive = false;
+        score++;
+        scoreEl.textContent = String(score);
+        playKillSound();
+      }
+
+      // ---------- Crosshair ----------
+      function drawCrosshair() {
+        if (!finger.visible) return;
+
+        ctx.save();
+        ctx.translate(finger.x, finger.y);
+
+        ctx.strokeStyle = "rgba(255,255,255,0.95)";
+        ctx.lineWidth = Math.max(2, canvas.width * 0.0016);
+        const s = Math.max(14, canvas.width * 0.013);
+
+        ctx.beginPath();
+        ctx.moveTo(-s, 0); ctx.lineTo(s, 0);
+        ctx.moveTo(0, -s); ctx.lineTo(0, s);
+        ctx.stroke();
+
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = "rgba(255,255,255,0.85)";
+        ctx.beginPath();
+        ctx.arc(0, 0, 5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = 0.22;
+        ctx.beginPath();
+        ctx.arc(0, 0, s * 1.2, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.restore();
+      }
+
+      // ---------- Dwell-to-kill ----------
+      function updateDwellLock() {
+        if (!finger.visible || gameOver) {
+          lockedCrowId = null;
+          lockEl.textContent = "—";
+          return;
+        }
+
+        let best = null;
+        let bestDist = Infinity;
+
+        for (const c of crows) {
+          if (!c.alive) continue;
+          const d = Math.hypot(finger.x - c.x, finger.y - c.y);
+          const hitR = c.r * 1.35;
+          if (d <= hitR && d < bestDist) { best = c; bestDist = d; }
+        }
+
+        const now = performance.now();
+
+        if (!best) {
+          lockedCrowId = null;
+          lockEl.textContent = "—";
+          return;
+        }
+
+        if (lockedCrowId !== best.id) {
+          lockedCrowId = best.id;
+          lockedSince = now;
+        }
+
+        const heldMs = now - lockedSince;
+        const pct = Math.min(1, heldMs / DWELL_KILL_MS);
+        lockEl.textContent = `${Math.round(pct * 100)}%`;
+
+        if (heldMs >= DWELL_KILL_MS) {
+          killCrow(best);
+          lockedCrowId = null;
+          lockEl.textContent = "—";
+        }
+      }
+
+      function drawDwellRing() {
+        if (!finger.visible || lockedCrowId === null || gameOver) return;
+        const target = crows.find(c => c.id === lockedCrowId && c.alive);
+        if (!target) return;
+
+        const held = Math.min(1, (performance.now() - lockedSince) / DWELL_KILL_MS);
+        ctx.save();
+        ctx.strokeStyle = "rgba(255,255,255,0.9)";
+        ctx.lineWidth = Math.max(3, canvas.width * 0.0022);
+        ctx.beginPath();
+        ctx.arc(target.x, target.y, target.r * 1.65, -Math.PI/2, -Math.PI/2 + held * Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // ---------- MediaPipe Hands ----------
+      const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+      hands.setOptions({
+        maxNumHands: 2,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.65,
+        minTrackingConfidence: 0.65,
+      });
+
+      hands.onResults((results) => {
+        const now = performance.now();
+
+        if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+          finger.visible = false;
+          statusEl.className = gameOver ? "badge err" : "badge warn";
+          statusEl.textContent = gameOver ? "Game Over" : "Hand: not found";
+          lockedCrowId = null;
+          lockEl.textContent = "—";
+          if (lockedHandIndex !== null && now - handLastSeenAt > 800) lockedHandIndex = null;
+          return;
+        }
+
+        if (lockedHandIndex === null) lockedHandIndex = 0;
+        if (lockedHandIndex >= results.multiHandLandmarks.length) lockedHandIndex = 0;
+
+        const lm = results.multiHandLandmarks[lockedHandIndex];
+        handLastSeenAt = now;
+
+        const tip = lm[8]; // index fingertip
+        const w = canvas.width, h = canvas.height;
+
+        // mirror horizontally for natural feel
+        const rawX = (1 - tip.x) * w;
+        const rawY = tip.y * h;
+
+        // Adaptive smoothing: snappy when moving fast, stable when still
+        const dx = rawX - finger.smoothX;
+        const dy = rawY - finger.smoothY;
+        const sp = Math.hypot(dx, dy);
+
+        const ALPHA_MIN = 0.12;
+        const ALPHA_MAX = 0.60;
+        const alpha = Math.max(ALPHA_MIN, Math.min(ALPHA_MAX, sp / 80));
+
+        finger.smoothX += dx * alpha;
+        finger.smoothY += dy * alpha;
+
+        finger.x = finger.smoothX;
+        finger.y = finger.smoothY;
+        finger.visible = true;
+
+        if (!gameOver) {
+          statusEl.className = "badge";
+          statusEl.textContent = "Hand: tracking";
+        }
+      });
+
+      let camera = null;
+
+      // ---------- Main loop ----------
+      let lastT = performance.now();
+      function frame(now) {
+        if (!running) return;
+
+        resizeCanvasToDisplaySize();
+        const dt = Math.min(0.033, (now - lastT) / 1000);
+        lastT = now;
+
+        if (!gameOver) {
+          updateCrows(dt);
+          updateDwellLock();
+          if (shouldGameOver()) endGame();
+        }
+
+        drawSky();
+        for (const c of crows) drawCrow(c);
+        drawGrass();
+        drawDwellRing();
+        drawCrosshair();
+
+        if (gameOver) drawGameOverOverlay();
+
+        requestAnimationFrame(frame);
+      }
+
+      // ---------- Controls ----------
+      async function start() {
+        // start camera + loop once
+        if (running) return;
+
+        ensureAudio(); // unlock audio on click
+        statusEl.className = "badge warn";
+        statusEl.textContent = "Camera: requesting…";
+
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: 1280, height: 720, facingMode: "user" },
+            audio: false,
+          });
+          video.srcObject = stream;
+          await video.play();
+
+          camera = new Camera(video, {
+            onFrame: async () => { await hands.send({ image: video }); },
+            width: 1280,
+            height: 720,
+          });
+          camera.start();
+
+          ensureCrows();
+          running = true;
+          lastT = performance.now();
+          requestAnimationFrame(frame);
+
+          if (!gameOver) {
+            statusEl.className = "badge";
+            statusEl.textContent = "Hand: tracking";
+          }
+        } catch (err) {
+          console.error(err);
+          statusEl.className = "badge err";
+          statusEl.textContent = "Camera: blocked";
+          alert("Camera permission is needed. Allow camera access and click Start again.");
+        }
+      }
+
+      function resetGameStateOnly() {
+        score = 0;
+        scoreEl.textContent = "0";
+        crows.length = 0;
+        lockedCrowId = null;
+        lockEl.textContent = "—";
+        finger.visible = false;
+        lockedHandIndex = null;
+        gameOver = false;
+        startBtn.textContent = "Start";
+        statusEl.className = "badge warn";
+        statusEl.textContent = "Camera: waiting";
+        ensureCrows();
+      }
+
+      startBtn.addEventListener("click", async () => {
+        if (gameOver) {
+          // restart game (keep camera running if it already is)
+          resetGameStateOnly();
+          if (!running) await start();
+          return;
+        }
+        start();
+      });
+
+      resetBtn.addEventListener("click", () => {
+        resetGameStateOnly();
+      });
+
+      // Idle draw (before Start)
+      ensureCrows();
+      (function drawIdle() {
+        resizeCanvasToDisplaySize();
+        drawSky();
+        for (const c of crows) drawCrow(c);
+        drawGrass();
+        ctx.save();
+        ctx.globalAlpha = 0.72;
+        ctx.fillStyle = "rgba(0,0,0,0.35)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#fff";
+        ctx.font = `${Math.max(18, canvas.width * 0.02)}px system-ui`;
+        ctx.textAlign = "center";
+        ctx.fillText("Click Start → Use index finger → Hold 0.2s on crow", canvas.width/2, canvas.height*0.52);
+        ctx.restore();
+      })();
+    })();
+  </script>
+</body>
+</html>
